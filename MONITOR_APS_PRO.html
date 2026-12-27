@@ -1011,7 +1011,7 @@
               </select>
             </div>
             <div class="field">
-              <label for="fin-ied-select">Porte / Estrato IED do Município</label>
+              <label for="fin-ied-select">Porte / Estrato IED (referência cadastral — não altera valores do Comp. III)</label>
               <select id="fin-ied-select">
                 <option value="Estrato 1 (Menor porte / Maior vulnerabilidade)">Estrato 1 — Até 20 mil hab. / Alta vulnerab.</option>
                 <option value="Estrato 2 (Pequeno a médio porte)">Estrato 2 — 20 a 50 mil hab.</option>
@@ -1499,8 +1499,13 @@
         .toLowerCase().replace(/\s+/g, ' ').trim();
     }
 
+    function extractTeamIne(name) {
+      const m = /,\s*(\d{6,})\b/.exec(String(name || ''));
+      return m ? m[1] : '';
+    }
+
     function canonicalTeamKey(name) {
-      const cleaned = normStr(name).replace(/,\s*\d{6,}.*$/, '').replace(/\b(esf|eap|psf|ubs|equipe)\b/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+      const cleaned = normStr(name).replace(/,\s*\d{6,}.*$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
       return cleaned || normStr(name);
     }
 
@@ -1511,13 +1516,15 @@
       if (!s || s === '-' || s.toLowerCase() === 'nan') return null;
       let m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(s);
       if (m) {
-        const d = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
-        return isNaN(d.getTime()) ? null : d;
+        const day = Number(m[1]), mon = Number(m[2]), yr = Number(m[3]);
+        const d = new Date(yr, mon - 1, day);
+        return (!isNaN(d.getTime()) && d.getFullYear() === yr && d.getMonth() === mon - 1 && d.getDate() === day) ? d : null;
       }
       m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
       if (m) {
-        const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-        return isNaN(d.getTime()) ? null : d;
+        const yr = Number(m[1]), mon = Number(m[2]), day = Number(m[3]);
+        const d = new Date(yr, mon - 1, day);
+        return (!isNaN(d.getTime()) && d.getFullYear() === yr && d.getMonth() === mon - 1 && d.getDate() === day) ? d : null;
       }
       return null;
     }
@@ -1563,8 +1570,14 @@
 
     function toNum(val) {
       if (val == null) return NaN;
-      const s = String(val).trim().replace(/\./g, '').replace(',', '.');
+      if (typeof val === 'number') return isNaN(val) ? NaN : val;
+      let s = String(val).trim();
       if (!s || s === '-') return NaN;
+      if (s.includes(',')) {
+        s = s.replace(/\./g, '').replace(',', '.');
+      } else if (/^-?\d{1,3}(\.\d{3})+$/.test(s)) {
+        s = s.replace(/\./g, '');
+      }
       const n = Number(s);
       return isNaN(n) ? NaN : n;
     }
@@ -1744,6 +1757,24 @@
       return found;
     }
 
+    function isNegativeText(raw) {
+      const s = normStr(raw);
+      if (!s || s === '-') return true;
+      return /^(nao|n|0|false|sem registro|sem dose|nenhuma|nenhum|recus\w*|nao aplicad\w*|nao vacinad\w*)$/.test(s);
+    }
+
+    function evalPositiveVaccine(raw, refDate, minDate = null) {
+      if (isNegativeText(raw)) return false;
+      const dts = extractAllDates(raw);
+      if (dts.length) {
+        return dts.some((d) => (!refDate || d <= refDate) && (!minDate || d >= minDate));
+      }
+      const s = normStr(raw);
+      if (/^(sim|s|aplicad\w*|vacinad\w*|ok|completo|completa)$/.test(s)) return true;
+      const n = toNum(raw);
+      return !isNaN(n) && n > 0;
+    }
+
     function parseEsusCSV(text, fileName) {
       const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
       const headerSlice = lines.slice(0, 35).join('\n');
@@ -1895,6 +1926,7 @@
         fileName,
         indicator,
         teamLabel,
+        ine: extractTeamIne(teamLabel),
         canonicalKey: canonicalTeamKey(teamLabel),
         generatedDate,
         headers,
@@ -2065,10 +2097,10 @@
             if (state.excludeForaDeArea && isForaDeArea(row, commonCols)) { excludedFA++; return; }
             const info = getCommonPatientInfo(row, commonCols, f.teamLabel, f.canonicalKey);
             const ageDays = info.dob ? diffDays(info.dob, ref) : NaN;
-            if (state.c2OnlyUnder2 && !isNaN(ageDays) && ageDays > 731) { excludedAge++; return; }
+            if (state.c2OnlyUnder2 && !isNaN(ageDays) && (ageDays > 731 || ageDays < 0)) { excludedAge++; return; }
 
             const dtC1 = parseDateFlexible(cDt1 ? row[cDt1] : '');
-            const c1Days = (info.dob && dtC1) ? diffDays(info.dob, dtC1) : NaN;
+            const c1Days = (info.dob && dtC1 && dtC1 <= ref) ? diffDays(info.dob, dtC1) : NaN;
             const okA = !isNaN(c1Days) && c1Days >= 0 && c1Days <= 30;
             const expA = !okA && !isNaN(ageDays) && ageDays > 30;
 
@@ -2080,29 +2112,29 @@
 
             const dtV1 = parseDateFlexible(cV1 ? row[cV1] : '');
             const dtV2 = parseDateFlexible(cV2 ? row[cV2] : '');
-            const v1Days = (info.dob && dtV1) ? diffDays(info.dob, dtV1) : NaN;
+            const v1Days = (info.dob && dtV1 && dtV1 <= ref) ? diffDays(info.dob, dtV1) : NaN;
             const limit6m = info.dob ? addMonths(info.dob, 6) : null;
             const okV1 = !isNaN(v1Days) && v1Days >= 0 && v1Days <= 30;
-            const okV2 = Boolean(dtV2 && info.dob && limit6m && dtV2 >= info.dob && dtV2 <= limit6m && (!dtV1 || formatDateISO(dtV2) !== formatDateISO(dtV1)));
+            const okV2 = Boolean(dtV2 && dtV2 <= ref && info.dob && limit6m && dtV2 >= info.dob && dtV2 <= limit6m && (!dtV1 || formatDateISO(dtV2) !== formatDateISO(dtV1)));
             const okD = okV1 && okV2;
             const expV1 = !okV1 && !isNaN(ageDays) && ageDays > 30;
             const expV2 = !okV2 && Boolean(limit6m && ref > limit6m);
             const expD = !okD && (expV1 || expV2);
 
-            const pentaEntries = parseVaccineEntries(cPenta ? row[cPenta] : '').filter((v) => /PENTA|HEXA/i.test(v.name));
+            const pentaEntries = parseVaccineEntries(cPenta ? row[cPenta] : '').filter((v) => v.date <= ref && /PENTA|HEXA/i.test(v.name));
             const nPenta = countSpacedDoses(pentaEntries.map((v) => v.date), 30);
             const okPenta = nPenta >= 3;
 
-            const vipEntries = parseVaccineEntries(cVip ? row[cVip] : '').filter((v) => /VIP|INATIVADA|HEXA|PENTA ACELULAR/i.test(v.name));
+            const vipEntries = parseVaccineEntries(cVip ? row[cVip] : '').filter((v) => v.date <= ref && /VIP|INATIVADA|HEXA|PENTA ACELULAR/i.test(v.name));
             const nVip = countSpacedDoses(vipEntries.map((v) => v.date), 30);
             const okVip = nVip >= 3;
 
             const dob12m = info.dob ? addMonths(info.dob, 12) : null;
-            const scrEntries = parseVaccineEntries(cScr ? row[cScr] : '').filter((v) => !dob12m || v.date >= dob12m);
-            const nScr = scrEntries.length;
+            const scrEntries = parseVaccineEntries(cScr ? row[cScr] : '').filter((v) => v.date <= ref && (!dob12m || v.date >= dob12m));
+            const nScr = countSpacedDoses(scrEntries.map((v) => v.date), 30);
             const okScr = nScr >= 2;
 
-            const pneumoEntries = parseVaccineEntries(cPneumo ? row[cPneumo] : '');
+            const pneumoEntries = parseVaccineEntries(cPneumo ? row[cPneumo] : '').filter((v) => v.date <= ref);
             const nPneumo = countSpacedDoses(pneumoEntries.map((v) => v.date), 30);
             const okPneumo = nPneumo >= 2;
 
@@ -2179,17 +2211,19 @@
             if (dtDesf) endPuerp = new Date(dtDesf.getFullYear(), dtDesf.getMonth(), dtDesf.getDate() + 42);
             else if (dum) endPuerp = new Date(dum.getFullYear(), dum.getMonth(), dum.getDate() + 336);
 
-            if (state.c3OnlyActive && endPuerp && endPuerp < firstDayRefMonth) {
+            if (state.c3OnlyActive && ((endPuerp && endPuerp < firstDayRefMonth) || (dum && dum > ref))) {
               excludedClosed++;
               return;
             }
 
             const igSem = dum ? Math.floor(diffDays(dum, ref) / 7) : toNum(cIg ? row[cIg] : '');
-            const inPuerp = Boolean((dtDesf && ref >= dtDesf) || (!isNaN(igSem) && igSem >= 42) || (toNum(cPuerp ? row[cPuerp] : '') > 0));
+            const qPuerpVal = toNum(cPuerp ? row[cPuerp] : '') || 0;
+            const qVisPuerpVal = toNum(cVisPuerp ? row[cVisPuerp] : '') || 0;
+            const inPuerp = Boolean((dtDesf && ref >= dtDesf) || (!isNaN(igSem) && igSem >= 42) || qPuerpVal > 0 || qVisPuerpVal > 0);
 
             const qAte12 = toNum(cAte12 ? row[cAte12] : '') || 0;
             const okA = qAte12 >= 1;
-            const expA = !okA && !isNaN(igSem) && igSem > 12;
+            const expA = !okA && (inPuerp || (!isNaN(igSem) && igSem > 12));
 
             const qPN = toNum(cPN ? row[cPN] : '') || 0;
             const okB = qPN >= 7;
@@ -2208,10 +2242,10 @@
             const alerts = [];
             let okF = false;
             let dtpaDetail = 'Sem registro de dTpa';
-            if (dtpaRaw && dtpaRaw !== '-') {
-              const dts = extractAllDates(dtpaRaw);
+            if (!isNegativeText(dtpaRaw)) {
+              const dts = extractAllDates(dtpaRaw).filter((d) => d <= ref);
               if (dts.length && dum) {
-                const validDose = dts.find((d) => diffDays(dum, d) / 7 >= 20);
+                const validDose = dts.find((d) => d >= dum && diffDays(dum, d) / 7 >= 20);
                 if (validDose) {
                   const sem = (diffDays(dum, validDose) / 7).toFixed(1).replace('.', ',');
                   okF = true;
@@ -2221,9 +2255,14 @@
                   dtpaDetail = `Dose precoce com ${sem} semanas (${formatDateBR(dts[0])}) — exige ≥ 20ª semana`;
                   alerts.push(`dTpa precoce (${sem} sem)`);
                 }
-              } else {
+              } else if (dts.length) {
+                okF = true;
+                dtpaDetail = `Registrada (${formatDateBR(dts[0])})`;
+              } else if (evalPositiveVaccine(dtpaRaw, ref)) {
                 okF = true;
                 dtpaDetail = `Registrada (${dtpaRaw})`;
+              } else {
+                dtpaDetail = `Registro inválido/futuro (${dtpaRaw})`;
               }
             }
 
@@ -2234,7 +2273,7 @@
             if (!isSim(cHepB1)) missG.push('Hepatite B');
             if (!isSim(cHepC1)) missG.push('Hepatite C');
             const okG = missG.length === 0;
-            const expG = !okG && !isNaN(igSem) && igSem > 13;
+            const expG = !okG && (inPuerp || (!isNaN(igSem) && igSem > 13));
 
             const missH = [];
             if (!isSim(cHiv3)) missH.push('HIV');
@@ -2440,13 +2479,13 @@
             if (vis.truncatedWarn) truncatedCount++;
 
             const infRaw = String(cInf ? row[cInf] : '').trim();
-            const okD = Boolean(infRaw && infRaw !== '-');
+            const okD = evalPositiveVaccine(infRaw, ref, cutoff12);
 
             const practices = {
               A: { ok: okA, pts: okA ? 25 : 0, max: 25, detail: `Últ. médico: ${!isNaN(mMed) ? mMed + ' meses' : '-'} • Últ. enfermagem: ${!isNaN(mEnf) ? mEnf + ' meses' : '-'}` },
               B: { ok: okB, pts: okB ? 25 : 0, max: 25, detail: `${qPA12} registro(s) simultâneo(s) de peso e altura em 12 meses` },
               C: { ok: vis.ok, warn: vis.truncatedWarn, pts: vis.ok ? 25 : 0, max: 25, detail: vis.detail },
-              D: { ok: okD, pts: okD ? 25 : 0, max: 25, detail: okD ? infRaw : 'Sem dose de Influenza nos últimos 12 meses' }
+              D: { ok: okD, pts: okD ? 25 : 0, max: 25, detail: okD ? infRaw : 'Sem dose de Influenza válida nos últimos 12 meses' }
             };
 
             const score = Object.values(practices).reduce((s, p) => s + p.pts, 0);
@@ -2489,15 +2528,16 @@
             if (state.excludeForaDeArea && isForaDeArea(row, commonCols)) { excludedFA++; return; }
             const sexo = normStr(cSexo ? row[cSexo] : '');
             const gen = normStr(cGen ? row[cGen] : '');
-            if (sexo === 'feminino' && gen.includes('mulher trans')) return;
-            if (sexo !== 'feminino' && !gen.includes('homem trans')) return;
+            const isFem = sexo === 'feminino' || sexo === 'f';
+            if (isFem && gen.includes('mulher trans')) return;
+            if (!isFem && !gen.includes('homem trans')) return;
 
             const info = getCommonPatientInfo(row, commonCols, f.teamLabel, f.canonicalKey);
             const age = calcAgeYears(info.dob, ref);
             if (isNaN(age) || age < 9 || age > 69) return;
 
             const eligA = age >= 25 && age <= 64;
-            const eligB = age >= 9 && age <= 14 && sexo === 'feminino';
+            const eligB = age >= 9 && age <= 14 && isFem;
             const eligC = age >= 14 && age <= 69;
             const eligD = age >= 50 && age <= 69;
 
@@ -2510,7 +2550,7 @@
             const okA = eligA && Boolean((dtColoSol && dtColoSol >= cutSol && dtColoSol <= ref) || (dtColoAv && dtColoAv >= cutAv && dtColoAv <= ref));
 
             const hpvRaw = String(cHpv ? row[cHpv] : '').trim();
-            const okB = eligB && Boolean(hpvRaw && hpvRaw !== '-');
+            const okB = eligB && evalPositiveVaccine(hpvRaw, ref);
 
             const dtSsr = parseDateFlexible(cSsr ? row[cSsr] : '');
             const okC = eligC && Boolean(dtSsr && dtSsr >= cutoff12 && dtSsr <= ref);
@@ -2521,7 +2561,7 @@
 
             const practices = {
               A: { na: !eligA, ok: okA, pts: okA ? 20 : 0, max: eligA ? 20 : 0, detail: !eligA ? 'Fora da faixa etária (25 a 64 anos)' : `Solicitação: ${formatDateBR(dtColoSol)} • Avaliação: ${formatDateBR(dtColoAv)}` },
-              B: { na: !eligB, ok: okB, pts: okB ? 30 : 0, max: eligB ? 30 : 0, detail: !eligB ? 'Fora da faixa etária (9 a 14 anos, sexo feminino)' : (okB ? hpvRaw : 'Sem dose de HPV registrada') },
+              B: { na: !eligB, ok: okB, pts: okB ? 30 : 0, max: eligB ? 30 : 0, detail: !eligB ? 'Fora da faixa etária (9 a 14 anos, sexo feminino)' : (okB ? hpvRaw : 'Sem dose de HPV válida registrada') },
               C: { na: !eligC, ok: okC, pts: okC ? 30 : 0, max: eligC ? 30 : 0, detail: !eligC ? 'Fora da faixa etária (14 a 69 anos)' : (dtSsr ? `Último atendimento: ${formatDateBR(dtSsr)}` : 'Sem atendimento nos últimos 12 meses') },
               D: { na: !eligD, ok: okD, pts: okD ? 20 : 0, max: eligD ? 20 : 0, detail: !eligD ? 'Fora da faixa etária (50 a 69 anos)' : `Solicitação: ${formatDateBR(dtMamaSol)} • Avaliação: ${formatDateBR(dtMamaAv)}` }
             };
@@ -2588,7 +2628,9 @@
           const weighted = den > 0 ? (okCount / den) * pr.pts : 0;
           return { ...pr, okCount, den, pct, weighted, concept: classifyScore(pct) };
         });
-        const totalScore = stats.reduce((s, x) => s + x.weighted, 0);
+        const activePts = stats.reduce((s, x) => s + (x.den > 0 ? x.pts : 0), 0);
+        const rawScore = stats.reduce((s, x) => s + x.weighted, 0);
+        const totalScore = activePts > 0 ? (rawScore / activePts) * 100 : 0;
         return { stats, totalScore };
       };
 
@@ -2637,7 +2679,9 @@
     function saveQuadStorage() {
       try {
         localStorage.setItem(QUAD_STORAGE_KEY, JSON.stringify(state.quadData));
-      } catch {}
+      } catch {
+        showToast('Não foi possível salvar os dados quadrimestrais no navegador (cota de armazenamento).', 'warning');
+      }
     }
 
     function getAllTeamsSnapshot() {
@@ -2669,7 +2713,7 @@
 
     function computeComponentIIIFromScores(scoresObj) {
       const codes = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7'];
-      let totalNota = 0;
+      let rawNota = 0;
       let usedWeight = 0;
       codes.forEach((code) => {
         const val = scoresObj[code];
@@ -2678,12 +2722,14 @@
           const factor = conceptToFactor(concept);
           const weight = INDICATOR_META[code].weight;
           if (factor != null) {
-            totalNota += factor * weight;
+            rawNota += factor * weight;
             usedWeight += weight;
           }
         }
       });
-      return { totalNota, usedWeight, concept: usedWeight > 0 ? classifyComponentIII(totalNota) : 'Sem dados' };
+      const totalNota = usedWeight > 0 ? (rawNota / usedWeight) * 10 : 0;
+      const isPartial = usedWeight > 0 && usedWeight < 10;
+      return { totalNota, rawNota, usedWeight, isPartial, concept: usedWeight > 0 ? classifyComponentIII(totalNota) : 'Sem dados' };
     }
 
     function saveCurrentMonthToQuad() {
@@ -2720,7 +2766,7 @@
     function computeTeamQuad(entry) {
       const codes = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7'];
       const rows = {};
-      let notaFinal = 0;
+      let rawNota = 0;
       let pesoAtivo = 0;
 
       codes.forEach((code) => {
@@ -2732,17 +2778,21 @@
         const weight = INDICATOR_META[code].weight;
         const nota = factor != null ? factor * weight : null;
         if (nota != null) {
-          notaFinal += nota;
+          rawNota += nota;
           pesoAtivo += weight;
         }
         rows[code] = { months: arr, avg, concept, factor, weight, nota };
       });
 
+      const notaFinal = pesoAtivo > 0 ? (rawNota / pesoAtivo) * 10 : null;
+      const isPartial = pesoAtivo > 0 && pesoAtivo < 10;
       return {
         rows,
-        notaFinal: pesoAtivo > 0 ? notaFinal : null,
+        notaFinal,
+        rawNota: pesoAtivo > 0 ? rawNota : null,
         pesoAtivo,
-        incentivo: pesoAtivo > 0 ? classifyComponentIII(notaFinal) : 'Sem dados'
+        isPartial,
+        incentivo: notaFinal != null ? classifyComponentIII(notaFinal) : 'Sem dados'
       };
     }
 
@@ -2824,7 +2874,7 @@
         const r = selComp.rows[code];
         const inputs = [0, 1, 2, 3].map((slot) => {
           const v = r.months[slot] != null ? String(r.months[slot]).replace('.', ',') : '';
-          return `<td class="text-center"><input type="text" class="quad-input" value="${v}" placeholder="-" onchange="updateQuadCell('${escapeHtml(state.quadSelectedTeam)}','${code}',${slot},this.value)" /></td>`;
+          return `<td class="text-center"><input type="text" class="quad-input" value="${v}" placeholder="-" data-team="${escapeHtml(state.quadSelectedTeam)}" data-code="${code}" data-slot="${slot}" /></td>`;
         }).join('');
         return `
           <tr>
@@ -2842,7 +2892,7 @@
       document.getElementById('quad-summary-box').innerHTML = `
         <div>
           <strong>Nota Final do Componente III:</strong> ${selComp.notaFinal != null ? fmtNum(selComp.notaFinal) : '-'} / 10,00
-          <span style="color:#64748b; margin-left:8px;">(Pesos contabilizados: ${selComp.pesoAtivo} de 10)</span>
+          <span style="color:#64748b; margin-left:8px;">(Pesos contabilizados: ${selComp.pesoAtivo} de 10${selComp.isPartial ? ' — nota parcial normalizada' : ''})</span>
         </div>
         <div>
           Classificação para Incentivo Financeiro (Quadro 6): <span class="badge ${badgeClass(selComp.incentivo)}" style="font-size:12px; padding:4px 10px;">${selComp.incentivo}</span>
@@ -2850,7 +2900,7 @@
       `;
 
       // Gráfico de Evolução Histórica (Mês 1 a Mês 4)
-      renderQuadEvolutionChart(periodObj, computedAll);
+      renderQuadEvolutionChart(periodObj);
 
       // Tabela de todas as equipes
       document.getElementById('quad-all-tbody').innerHTML = computedAll.map((t) => {
@@ -2860,9 +2910,9 @@
         }).join('');
         return `
           <tr>
-            <td><button class="link-btn" onclick="selectQuadTeam('${escapeHtml(t.key)}')">${escapeHtml(t.teamLabel)}</button></td>
+            <td><button type="button" class="link-btn" data-select-quad-team="${escapeHtml(t.key)}">${escapeHtml(t.teamLabel)}</button></td>
             ${cols}
-            <td class="text-center"><strong>${t.notaFinal != null ? fmtNum(t.notaFinal) : '-'}</strong></td>
+            <td class="text-center"><strong>${t.notaFinal != null ? fmtNum(t.notaFinal) : '-'}</strong>${t.isPartial ? `<div style="font-size:10px; color:#64748b;">Parcial (${t.pesoAtivo}/10)</div>` : ''}</td>
             <td class="text-center"><span class="badge ${badgeClass(t.incentivo)}">${t.incentivo}</span></td>
           </tr>
         `;
@@ -2924,7 +2974,7 @@
           <span class="file-chip">
             <span class="tag">${escapeHtml(f.indicator)}</span>
             <span>${escapeHtml(f.teamLabel)} (${escapeHtml(f.fileName)})</span>
-            <button type="button" title="Remover arquivo" onclick="removeFile('${escapeHtml(f.id)}')">&times;</button>
+            <button type="button" title="Remover arquivo" data-remove-file="${escapeHtml(f.id)}">&times;</button>
           </span>
         `).join('');
       }
@@ -3091,7 +3141,7 @@
         return `
           <tr>
             <td>
-              <button class="link-btn" onclick="openModal(${globalIdx})">${escapeHtml(p.name)}</button>${riskHtml}
+              <button type="button" class="link-btn" data-open-modal="${globalIdx}">${escapeHtml(p.name)}</button>${riskHtml}
               <div style="font-size:11px; color:#64748b;">${escapeHtml(p.teamLabel)} • CPF: ${escapeHtml(p.cpf)}</div>
             </td>
             <td class="text-center nowrap"><strong>${escapeHtml(p.microarea)}</strong></td>
@@ -3176,6 +3226,7 @@
             <td class="text-center">
               <div><strong>${comp.usedWeight > 0 ? fmtNum(comp.totalNota) : '-'}</strong></div>
               <span class="badge ${badgeClass(comp.concept)}">${comp.concept}</span>
+              ${comp.isPartial ? `<div style="font-size:10px; color:#64748b; margin-top:2px;">Parcial (${comp.usedWeight}/10)</div>` : ''}
             </td>
           </tr>
         `;
@@ -3359,7 +3410,14 @@
     }
 
     function downloadCSV(filename, headers, rows) {
-      const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
+      const esc = (v) => {
+        let s = String(v == null ? '' : v);
+        const trimmed = s.trimStart();
+        if (/^[=+@]/.test(trimmed) || (trimmed.startsWith('-') && trimmed !== '-' && !/^-\d+([.,]\d+)?$/.test(trimmed))) {
+          s = "'" + s;
+        }
+        return `"${s.replace(/"/g, '""')}"`;
+      };
       const csv = '\uFEFF' + [headers.map(esc).join(';'), ...rows.map((r) => r.map(esc).join(';'))].join('\r\n');
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
@@ -3420,6 +3478,24 @@
       });
     }
 
+    function ensureQuadPeriodOption(quadKey) {
+      if (!/^(\d{4})-Q([123])$/.test(String(quadKey || ''))) return;
+      const selQuad = document.getElementById('quad-period-select');
+      if (!selQuad) return;
+      if (!Array.from(selQuad.options).some((o) => o.value === quadKey)) {
+        const [, yr, q] = /^(\d{4})-Q([123])$/.exec(quadKey);
+        const opt = document.createElement('option');
+        opt.value = quadKey;
+        const labels = {
+          '1': `1º Quadrimestre (Jan a Abr • Ref. 30/04/${yr})`,
+          '2': `2º Quadrimestre (Mai a Ago • Ref. 31/08/${yr})`,
+          '3': `3º Quadrimestre (Set a Dez • Ref. 31/12/${yr})`
+        };
+        opt.textContent = `${yr} — ${labels[q]}`;
+        selQuad.appendChild(opt);
+      }
+    }
+
     let persistTimer = null;
     function persistFiles() {
       clearTimeout(persistTimer);
@@ -3433,6 +3509,12 @@
               files: state.files,
               refDateISO: formatDateISO(state.refDate),
               quadPeriod: state.quadPeriod,
+              filters: {
+                c2OnlyUnder2: state.c2OnlyUnder2,
+                c3OnlyActive: state.c3OnlyActive,
+                excludeForaDeArea: state.excludeForaDeArea,
+                acsAcceptTruncated: state.acsAcceptTruncated
+              },
               savedAt: Date.now()
             }, 'current');
             tx.oncomplete = () => resolve();
@@ -3456,16 +3538,23 @@
         });
         db.close();
 
+        if (state.files.length > 0) return;
+
         if (saved && Array.isArray(saved.files) && saved.files.length > 0) {
           state.files = saved.files.map((f) => ({
             ...f,
+            ine: f.ine || extractTeamIne(f.teamLabel),
             generatedDate: f.generatedDate ? new Date(f.generatedDate) : null
           }));
+          if (saved.filters && typeof saved.filters === 'object') {
+            if (typeof saved.filters.c2OnlyUnder2 === 'boolean') state.c2OnlyUnder2 = saved.filters.c2OnlyUnder2;
+            if (typeof saved.filters.c3OnlyActive === 'boolean') state.c3OnlyActive = saved.filters.c3OnlyActive;
+            if (typeof saved.filters.excludeForaDeArea === 'boolean') state.excludeForaDeArea = saved.filters.excludeForaDeArea;
+            if (typeof saved.filters.acsAcceptTruncated === 'boolean') state.acsAcceptTruncated = saved.filters.acsAcceptTruncated;
+          }
           if (saved.quadPeriod) {
-            const selQuad = document.getElementById('quad-period-select');
-            if (selQuad && Array.from(selQuad.options).some((o) => o.value === saved.quadPeriod)) {
-              state.quadPeriod = saved.quadPeriod;
-            }
+            ensureQuadPeriodOption(saved.quadPeriod);
+            state.quadPeriod = saved.quadPeriod;
           }
           if (saved.refDateISO) {
             const d = parseDateFlexible(saved.refDateISO);
@@ -3557,8 +3646,10 @@
           const parsed = parseEsusCSV(text, file.name);
           if (parsed.indicator === 'C1') {
             state.files = state.files.filter((x) => !(x.indicator === 'C1' && x.fileName === parsed.fileName));
+          } else if (parsed.ine) {
+            state.files = state.files.filter((x) => !(x.indicator === parsed.indicator && (x.ine ? x.ine === parsed.ine : x.canonicalKey === parsed.canonicalKey)));
           } else if (parsed.canonicalKey) {
-            state.files = state.files.filter((x) => !(x.indicator === parsed.indicator && x.canonicalKey === parsed.canonicalKey));
+            state.files = state.files.filter((x) => !(x.indicator === parsed.indicator && !x.ine && x.canonicalKey === parsed.canonicalKey));
           } else {
             state.files = state.files.filter((x) => !(x.fileName === parsed.fileName && x.indicator === parsed.indicator));
           }
@@ -3575,10 +3666,8 @@
       if (okCount > 0) {
         if (latestGenDate) {
           const detectedQuad = getQuadrimestreFromDate(latestGenDate);
-          const selQuad = document.getElementById('quad-period-select');
-          if (selQuad && Array.from(selQuad.options).some((o) => o.value === detectedQuad)) {
-            state.quadPeriod = detectedQuad;
-          }
+          ensureQuadPeriodOption(detectedQuad);
+          state.quadPeriod = detectedQuad;
           state.refDate = getQuadrimestreEndDate(detectedQuad);
           document.getElementById('ref-date-input').value = formatDateISO(state.refDate);
         }
@@ -3595,6 +3684,11 @@
     // -------------------------------------------------------------------------
     const DEFAULT_LOGO_SVG = `<svg width="26" height="26" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M26 10h12v16h16v12H38v16H26V38H10V26h16V10z" fill="#ffffff" fill-opacity="0.18"/><rect x="15" y="34" width="8" height="18" rx="3" fill="#99f6e4"/><rect x="28" y="22" width="8" height="30" rx="3" fill="#ffffff"/><rect x="41" y="13" width="8" height="39" rx="3" fill="#5eead4"/></svg>`;
 
+    function sanitizeLogoDataUrl(url) {
+      const s = String(url || '').trim();
+      return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s) ? s : '';
+    }
+
     function loadWhiteLabel() {
       try {
         const raw = localStorage.getItem(WL_STORAGE_KEY);
@@ -3604,7 +3698,7 @@
             state.whiteLabel = {
               orgName: parsed.orgName || '',
               subTitle: parsed.subTitle || '',
-              logoDataUrl: parsed.logoDataUrl || ''
+              logoDataUrl: sanitizeLogoDataUrl(parsed.logoDataUrl)
             };
           }
         }
@@ -3622,6 +3716,7 @@
 
     function applyWhiteLabel() {
       const wl = state.whiteLabel;
+      const safeLogo = sanitizeLogoDataUrl(wl.logoDataUrl);
       const logoBox = document.getElementById('brand-logo-box');
       const titleEl = document.getElementById('brand-title-text');
       const subEl = document.getElementById('brand-sub-text');
@@ -3630,8 +3725,8 @@
       const printTitle = document.getElementById('print-title');
 
       if (logoBox) {
-        logoBox.innerHTML = wl.logoDataUrl
-          ? `<img src="${wl.logoDataUrl}" alt="Brasão" />`
+        logoBox.innerHTML = safeLogo
+          ? `<img src="${safeLogo}" alt="Brasão" />`
           : DEFAULT_LOGO_SVG;
       }
       if (titleEl) {
@@ -3645,8 +3740,8 @@
           : 'Avaliação Mensal da Atenção Primária à Saúde • Notas Metodológicas 2026 (e-SUS APS)';
       }
       if (printLogo) {
-        if (wl.logoDataUrl) {
-          printLogo.src = wl.logoDataUrl;
+        if (safeLogo) {
+          printLogo.src = safeLogo;
           printLogo.classList.remove('hidden');
         } else {
           printLogo.classList.add('hidden');
@@ -3665,7 +3760,7 @@
     function openWhiteLabelModal() {
       document.getElementById('wl-org-input').value = state.whiteLabel.orgName || '';
       document.getElementById('wl-sub-input').value = state.whiteLabel.subTitle || '';
-      state.wlDraftLogo = state.whiteLabel.logoDataUrl || '';
+      state.wlDraftLogo = sanitizeLogoDataUrl(state.whiteLabel.logoDataUrl);
       document.getElementById('wl-logo-input').value = '';
       renderWlPreview();
       document.getElementById('whitelabel-modal').classList.add('open');
@@ -3678,8 +3773,9 @@
     function renderWlPreview() {
       const box = document.getElementById('wl-preview-img');
       if (!box) return;
-      box.innerHTML = state.wlDraftLogo
-        ? `<img src="${state.wlDraftLogo}" alt="Prévia do Brasão" />`
+      const safeLogo = sanitizeLogoDataUrl(state.wlDraftLogo);
+      box.innerHTML = safeLogo
+        ? `<img src="${safeLogo}" alt="Prévia do Brasão" />`
         : 'Sem brasão';
     }
 
@@ -3706,8 +3802,7 @@
           renderWlPreview();
         };
         img.onerror = () => {
-          state.wlDraftLogo = ev.target.result;
-          renderWlPreview();
+          showToast('Arquivo de imagem inválido ou não suportado para o brasão.', 'error');
         };
         img.src = ev.target.result;
       };
@@ -3743,7 +3838,9 @@
           finInclude13: state.finInclude13,
           finTeamMods: state.finTeamMods
         }));
-      } catch {}
+      } catch {
+        showToast('Não foi possível salvar a configuração financeira no navegador.', 'warning');
+      }
     }
 
     function getFinTeamsData() {
@@ -3756,7 +3853,7 @@
           .sort((a, b) => periodObj[a].teamLabel.localeCompare(periodObj[b].teamLabel))
           .map((k) => {
             const c = computeTeamQuad(periodObj[k]);
-            return { key: k, teamLabel: periodObj[k].teamLabel, nota: c.notaFinal, concept: c.incentivo };
+            return { key: k, teamLabel: periodObj[k].teamLabel, nota: c.notaFinal, concept: c.incentivo, isPartial: c.isPartial, pesoAtivo: c.pesoAtivo };
           });
       } else {
         list = getAllTeamsSnapshot().map((t) => {
@@ -3765,7 +3862,9 @@
             key: t.canonicalKey,
             teamLabel: t.teamLabel,
             nota: comp.usedWeight > 0 ? comp.totalNota : null,
-            concept: comp.concept
+            concept: comp.concept,
+            isPartial: comp.isPartial,
+            pesoAtivo: comp.usedWeight
           };
         });
       }
@@ -3863,13 +3962,13 @@
         <tr>
           <td><strong>${escapeHtml(r.teamLabel)}</strong></td>
           <td class="text-center">
-            <select class="fin-select-sm" onchange="updateFinTeamMod('${escapeHtml(r.key)}', this.value)">
+            <select class="fin-select-sm" data-fin-team="${escapeHtml(r.key)}">
               <option value="eSF" ${r.modKey === 'eSF' ? 'selected' : ''}>eSF 40h</option>
               <option value="eAP30" ${r.modKey === 'eAP30' ? 'selected' : ''}>eAP 30h</option>
               <option value="eAP20" ${r.modKey === 'eAP20' ? 'selected' : ''}>eAP 20h</option>
             </select>
           </td>
-          <td class="text-center"><strong>${r.nota != null ? fmtNum(r.nota) : '-'}</strong></td>
+          <td class="text-center"><strong>${r.nota != null ? fmtNum(r.nota) : '-'}</strong>${r.isPartial ? `<div style="font-size:10px; color:#64748b;">Parcial (${r.pesoAtivo}/10)</div>` : ''}</td>
           <td class="text-center"><span class="badge ${badgeClass(r.concept)}">${r.concept}</span></td>
           <td class="text-center nowrap">${fmtBRL(r.atualMes)}</td>
           <td class="text-center nowrap">${fmtBRL(r.tetoMes)}</td>
@@ -3915,16 +4014,16 @@
       if (!ev) { showToast('Nenhum dado disponível para gerar o pacote de ACS.', 'warning'); return; }
 
       const meta = INDICATOR_META[code];
-      const list = (state.filteredNominal && state.filteredNominal.length) ? state.filteredNominal : ev.patients;
+      const list = Array.isArray(state.filteredNominal) ? state.filteredNominal : [];
+
+      if (!list.length) {
+        showToast('Nenhum paciente encontrado com os filtros atuais para gerar o pacote de ACS.', 'warning');
+        return;
+      }
 
       // Prioriza pacientes com pelo menos 1 pendência acionável
       const actionable = list.filter((p) => Object.values(p.practices).some((pr) => !pr.na && !pr.ok && !pr.expired));
       const targetList = actionable.length ? actionable : list;
-
-      if (!targetList.length) {
-        showToast('Nenhum paciente encontrado para gerar o pacote de ACS.', 'warning');
-        return;
-      }
 
       // Agrupar por Equipe + Microárea
       const groups = new Map();
@@ -3943,7 +4042,8 @@
       const wl = state.whiteLabel;
       const orgTitle = wl.orgName || 'Secretaria Municipal de Saúde — Atenção Primária à Saúde';
       const orgSub = wl.subTitle || 'Lista Nominal de Busca Ativa para Agentes Comunitários de Saúde (ACS)';
-      const logoHtml = wl.logoDataUrl ? `<img src="${wl.logoDataUrl}" class="acs-logo" alt="Brasão" />` : '';
+      const safeLogo = sanitizeLogoDataUrl(wl.logoDataUrl);
+      const logoHtml = safeLogo ? `<img src="${safeLogo}" class="acs-logo" alt="Brasão" />` : '';
 
       const pagesHtml = sortedGroups.map((g, idx) => {
         g.patients.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
@@ -4106,10 +4206,10 @@
           }
         }
       });
-      return peso > 0 ? Number(nota.toFixed(2)) : null;
+      return peso > 0 ? Number(((nota / peso) * 10).toFixed(2)) : null;
     }
 
-    function renderQuadEvolutionChart(periodObj, computedAll) {
+    function renderQuadEvolutionChart(periodObj) {
       const card = document.getElementById('quad-evolution-card');
       const svgWrap = document.getElementById('quad-chart-svg');
       const legendEl = document.getElementById('quad-chart-legend');
@@ -4128,6 +4228,7 @@
       if (metricSel) metricSel.value = state.quadChartMetric;
 
       const isNota = state.quadChartMetric === 'NOTA';
+      const isC1Metric = state.quadChartMetric === 'C1';
       const maxY = isNota ? 10 : 100;
       const metricsToPlot = state.quadChartMetric === 'ALL'
         ? ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7']
@@ -4172,15 +4273,23 @@
       const xFor = (i) => padL + (plotW / 3) * i;
       const yFor = (val) => padT + plotH - (Math.max(0, Math.min(maxY, val)) / maxY) * plotH;
 
-      // Faixas sutis de classificação (Ótimo > 75%, Bom > 50%, Suficiente > 25%)
-      const bands = `
-        <rect x="${padL}" y="${yFor(maxY)}" width="${plotW}" height="${yFor(maxY * 0.75) - yFor(maxY)}" fill="#dcfce7" opacity="0.35"/>
-        <rect x="${padL}" y="${yFor(maxY * 0.75)}" width="${plotW}" height="${yFor(maxY * 0.5) - yFor(maxY * 0.75)}" fill="#e0f2fe" opacity="0.32"/>
-        <rect x="${padL}" y="${yFor(maxY * 0.5)}" width="${plotW}" height="${yFor(maxY * 0.25) - yFor(maxY * 0.5)}" fill="#fef3c7" opacity="0.30"/>
-        <rect x="${padL}" y="${yFor(maxY * 0.25)}" width="${plotW}" height="${yFor(0) - yFor(maxY * 0.25)}" fill="#ffe4e6" opacity="0.28"/>
-      `;
+      // Faixas sutis de classificação (C1 usa curva em sino 50-70% Ótimo; demais >75% Ótimo)
+      const bands = isC1Metric
+        ? `
+          <rect x="${padL}" y="${yFor(100)}" width="${plotW}" height="${yFor(70) - yFor(100)}" fill="#ffe4e6" opacity="0.28"/>
+          <rect x="${padL}" y="${yFor(70)}" width="${plotW}" height="${yFor(50) - yFor(70)}" fill="#dcfce7" opacity="0.35"/>
+          <rect x="${padL}" y="${yFor(50)}" width="${plotW}" height="${yFor(30) - yFor(50)}" fill="#e0f2fe" opacity="0.32"/>
+          <rect x="${padL}" y="${yFor(30)}" width="${plotW}" height="${yFor(10) - yFor(30)}" fill="#fef3c7" opacity="0.30"/>
+          <rect x="${padL}" y="${yFor(10)}" width="${plotW}" height="${yFor(0) - yFor(10)}" fill="#ffe4e6" opacity="0.28"/>
+        `
+        : `
+          <rect x="${padL}" y="${yFor(maxY)}" width="${plotW}" height="${yFor(maxY * 0.75) - yFor(maxY)}" fill="#dcfce7" opacity="0.35"/>
+          <rect x="${padL}" y="${yFor(maxY * 0.75)}" width="${plotW}" height="${yFor(maxY * 0.5) - yFor(maxY * 0.75)}" fill="#e0f2fe" opacity="0.32"/>
+          <rect x="${padL}" y="${yFor(maxY * 0.5)}" width="${plotW}" height="${yFor(maxY * 0.25) - yFor(maxY * 0.5)}" fill="#fef3c7" opacity="0.30"/>
+          <rect x="${padL}" y="${yFor(maxY * 0.25)}" width="${plotW}" height="${yFor(0) - yFor(maxY * 0.25)}" fill="#ffe4e6" opacity="0.28"/>
+        `;
 
-      const yTicks = isNota ? [0, 2.5, 5, 7.5, 10] : [0, 25, 50, 75, 100];
+      const yTicks = isNota ? [0, 2.5, 5, 7.5, 10] : (isC1Metric ? [0, 10, 30, 50, 70, 100] : [0, 25, 50, 75, 100]);
       const gridLines = yTicks.map((t) => {
         const y = yFor(t);
         const lbl = isNota ? fmtNum(t, 1) : `${t}%`;
@@ -4239,7 +4348,7 @@
           <span class="chart-legend-dot" style="background:${s.color};"></span>
           <span>${escapeHtml(s.label)}</span>
         </span>
-      `).join('') + `<span style="margin-left:auto; font-size:11px; color:#64748b;">Faixas de fundo: Verde (Ótimo) &bull; Azul (Bom) &bull; Amarelo (Suficiente) &bull; Rosa (Regular)</span>`;
+      `).join('') + `<span style="margin-left:auto; font-size:11px; color:#64748b;">${isC1Metric ? 'Faixas C1: Verde 50–70% (Ótimo) &bull; Azul 30–50% (Bom) &bull; Amarelo 10–30% (Suf.) &bull; Rosa &le;10% ou &gt;70% (Reg.)' : 'Faixas de fundo: Verde (Ótimo) &bull; Azul (Bom) &bull; Amarelo (Suficiente) &bull; Rosa (Regular)'}</span>`;
     }
 
     window.addEventListener('DOMContentLoaded', () => {
@@ -4365,21 +4474,47 @@
         state.c2OnlyUnder2 = e.target.checked;
         evaluateAll();
         renderAll();
+        persistFiles();
       });
       document.getElementById('c3-only-active').addEventListener('change', (e) => {
         state.c3OnlyActive = e.target.checked;
         evaluateAll();
         renderAll();
+        persistFiles();
       });
       document.getElementById('exclude-fora-area').addEventListener('change', (e) => {
         state.excludeForaDeArea = e.target.checked;
         evaluateAll();
         renderAll();
+        persistFiles();
       });
       document.getElementById('acs-accept-truncated').addEventListener('change', (e) => {
         state.acsAcceptTruncated = e.target.checked;
         evaluateAll();
         renderAll();
+        persistFiles();
+      });
+
+      // Delegação de eventos para elementos dinâmicos (evita handlers inline e quebras com apóstrofo)
+      document.getElementById('files-chips').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-remove-file]');
+        if (btn) removeFile(btn.dataset.removeFile);
+      });
+      document.getElementById('quad-detail-tbody').addEventListener('change', (e) => {
+        const inp = e.target.closest('input.quad-input');
+        if (inp) updateQuadCell(inp.dataset.team, inp.dataset.code, Number(inp.dataset.slot), inp.value);
+      });
+      document.getElementById('quad-all-tbody').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-select-quad-team]');
+        if (btn) selectQuadTeam(btn.dataset.selectQuadTeam);
+      });
+      document.getElementById('nom-tbody').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-open-modal]');
+        if (btn) openModal(Number(btn.dataset.openModal));
+      });
+      document.getElementById('fin-tbody').addEventListener('change', (e) => {
+        const sel = e.target.closest('select[data-fin-team]');
+        if (sel) updateFinTeamMod(sel.dataset.finTeam, sel.value);
       });
 
       document.getElementById('f-team').addEventListener('change', () => {
